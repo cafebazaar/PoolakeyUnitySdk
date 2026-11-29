@@ -1,5 +1,6 @@
 using System;
 using System.Threading.Tasks;
+using System.Threading;
 using System.Collections.Generic;
 using Bazaar.Poolakey.Data;
 using Bazaar.Poolakey.Callbacks;
@@ -9,7 +10,11 @@ namespace Bazaar.Poolakey
 {
     public class Payment : Bridge
     {
+        private static readonly TimeSpan TrialEligibilityTimeout = TimeSpan.FromSeconds(15);
+
         PaymentConfiguration paymentConfiguration;
+        private ConnectionCallbackProxy connection;
+        public bool IsConnected => connection?.isConnected == true;
         public Payment(PaymentConfiguration paymentConfiguration) : base("com.farsitel.bazaar.PoolakeyBridge")
         {
             this.paymentConfiguration = paymentConfiguration;
@@ -21,8 +26,23 @@ namespace Bazaar.Poolakey
             if (isAndroid)
             {
                 var callback = new ConnectionCallbackProxy();
+                connection = callback;
                 bridge.Call("connect", paymentConfiguration.securityCheck.rsaPublicKey, callback);
-                result = await callback.taskCompletionSource.Task;
+                var pending = callback.taskCompletionSource.Task;
+                using (var timeout = new CancellationTokenSource())
+                {
+                    if (await Task.WhenAny(pending, Task.Delay(TimeSpan.FromSeconds(15), timeout.Token)) == pending)
+                    {
+                        timeout.Cancel();
+                        result = await pending;
+                    }
+                    else
+                    {
+                        if (connection == callback)
+                            Disconnect();
+                        result = new Result<bool>(Status.Failure, "Bazaar connection timed out.");
+                    }
+                }
             }
             else
             {
@@ -33,8 +53,9 @@ namespace Bazaar.Poolakey
         }
         public void Disconnect()
         {
-            if (isAndroid)
+            if (isAndroid && connection != null)
             {
+                connection = null;
                 bridge.Call("disconnect");
             }
         }
@@ -47,17 +68,7 @@ namespace Bazaar.Poolakey
                 bridge.Call("getSkuDetails", type.ToString(), productIds, callback);
                 result = await callback.taskCompletionSource.Task;
 
-                if (result.status == Status.Success)
-                {
-                    var trialSubscription = result.data.Find(x => x.sku == "trial_subscription");
-                    if (trialSubscription != null)
-                    {
-                        var trialCallback = new TrialSubscriptionCallbackProxy(trialSubscription);
-                        bridge.Call("checkTrialSubscriptionState", trialCallback);
-                        var trialResult = await trialCallback.taskCompletionSource.Task;
-                        trialSubscription = trialResult.data;
-                    }
-                }
+                result = await PopulateTrialEligibility(result);
             }
             else
             {
@@ -75,17 +86,7 @@ namespace Bazaar.Poolakey
                 bridge.Call("getSkuDetails", type.ToString(), productIds, callback);
                 result = await callback.taskCompletionSource.Task;
 
-                if (result.status == Status.Success)
-                {
-                    var trialSubscription = result.data.Find(x => x.sku == "trial_subscription");
-                    if (trialSubscription != null)
-                    {
-                        var trialCallback = new TrialSubscriptionCallbackProxy(trialSubscription);
-                        bridge.Call("checkTrialSubscriptionState", trialCallback);
-                        var trialResult = await trialCallback.taskCompletionSource.Task;
-                        trialSubscription = trialResult.data;
-                    }
-                }
+                result = await PopulateTrialEligibility(result);
             }
             else
             {
@@ -94,6 +95,31 @@ namespace Bazaar.Poolakey
             onComplete?.Invoke(result);
             return result;
         }
+
+        private async Task<Result<List<SKUDetails>>> PopulateTrialEligibility(Result<List<SKUDetails>> result)
+        {
+            if (result.status != Status.Success)
+                return result;
+
+            var trial = result.data.Find(item => item.sku == "trial_subscription");
+            if (trial == null)
+                return result;
+
+            var callback = new TrialSubscriptionCallbackProxy(trial);
+            var pending = callback.taskCompletionSource.Task;
+            using (var timeout = new CancellationTokenSource())
+            {
+                bridge.Call("checkTrialSubscriptionState", callback);
+                var delay = Task.Delay(TrialEligibilityTimeout, timeout.Token);
+                if (await Task.WhenAny(pending, delay) != pending)
+                    return new Result<List<SKUDetails>>(Status.Failure, "Trial eligibility request timed out.");
+
+                timeout.Cancel();
+                await pending;
+            }
+            return result;
+        }
+
 
         public async Task<Result<List<PurchaseInfo>>> GetPurchases(SKUDetails.Type type = SKUDetails.Type.all, Action<Result<List<PurchaseInfo>>> onComplete = null)
         {
