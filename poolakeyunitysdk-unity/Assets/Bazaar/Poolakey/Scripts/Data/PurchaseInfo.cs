@@ -7,7 +7,6 @@ namespace Bazaar.Poolakey.Data
         public string orderId, purchaseToken, payload, packageName, productId, originalJson, dataSignature;
         public State purchaseState;
         public long purchaseTime;
-        private AndroidJavaObject androidJavaObject;
 
         public PurchaseInfo() { }
         public PurchaseInfo(AndroidJavaObject entity)
@@ -20,6 +19,12 @@ namespace Bazaar.Poolakey.Data
             this.originalJson = entity.Get<string>("originalJson");
             this.dataSignature = entity.Get<string>("dataSignature");
             this.purchaseTime = entity.Get<long>("purchaseTime");
+            using (var state = entity.Call<AndroidJavaObject>("getPurchaseState"))
+            {
+                this.purchaseState = state?.Call<string>("name") == "PURCHASED"
+                    ? State.Purchased
+                    : State.Refunded;
+            }
         }
 
         override public string ToString() => $"orderId: {orderId}, purchaseToken: {purchaseToken}, productId: {productId}, purchaseState: {purchaseState}, purchaseTime: {purchaseTime}";
