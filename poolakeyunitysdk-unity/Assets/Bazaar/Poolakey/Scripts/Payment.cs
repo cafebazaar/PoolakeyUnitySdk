@@ -13,6 +13,8 @@ namespace Bazaar.Poolakey
         private static readonly TimeSpan TrialEligibilityTimeout = TimeSpan.FromSeconds(15);
 
         PaymentConfiguration paymentConfiguration;
+        private ConnectionCallbackProxy connection;
+        public bool IsConnected => connection?.isConnected == true;
         public Payment(PaymentConfiguration paymentConfiguration) : base("com.farsitel.bazaar.PoolakeyBridge")
         {
             this.paymentConfiguration = paymentConfiguration;
@@ -24,8 +26,23 @@ namespace Bazaar.Poolakey
             if (isAndroid)
             {
                 var callback = new ConnectionCallbackProxy();
+                connection = callback;
                 bridge.Call("connect", paymentConfiguration.securityCheck.rsaPublicKey, callback);
-                result = await callback.taskCompletionSource.Task;
+                var pending = callback.taskCompletionSource.Task;
+                using (var timeout = new CancellationTokenSource())
+                {
+                    if (await Task.WhenAny(pending, Task.Delay(TimeSpan.FromSeconds(15), timeout.Token)) == pending)
+                    {
+                        timeout.Cancel();
+                        result = await pending;
+                    }
+                    else
+                    {
+                        if (connection == callback)
+                            Disconnect();
+                        result = new Result<bool>(Status.Failure, "Bazaar connection timed out.");
+                    }
+                }
             }
             else
             {
@@ -36,8 +53,9 @@ namespace Bazaar.Poolakey
         }
         public void Disconnect()
         {
-            if (isAndroid)
+            if (isAndroid && connection != null)
             {
+                connection = null;
                 bridge.Call("disconnect");
             }
         }
